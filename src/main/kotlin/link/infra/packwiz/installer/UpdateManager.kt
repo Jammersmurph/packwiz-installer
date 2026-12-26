@@ -1,5 +1,9 @@
 package link.infra.packwiz.installer
 
+import dev.packupdater.sync.InstallTransaction
+import okio.blackholeSink
+import okio.source
+
 import cc.ekblad.toml.decode
 import com.google.gson.GsonBuilder
 import com.google.gson.JsonIOException
@@ -38,10 +42,23 @@ import kotlin.system.exitProcess
 class UpdateManager internal constructor(private val opts: Options, val ui: IUserInterface) {
 	private var cancelled = false
 	private var cancelledStartGame = false
-	private var errorsOccurred = false
+	private var retry = false
+
+	private var transaction: InstallTransaction
 
 	init {
-		start()
+		do {
+			retry = false
+			transaction = InstallTransaction(opts.packFolder.nioPath)
+			transaction.use {
+				try {
+					start()
+				} catch (failure: Exception) {
+					transaction.report("failed")
+					throw failure
+				}
+			}
+		} while (retry)
 	}
 
 	data class Options(
@@ -120,10 +137,10 @@ class UpdateManager internal constructor(private val opts: Options, val ui: IUse
 		// MultiMC MC and loader version checker
 		ui.submitProgress(InstallProgress("Loading MultiMC pack file..."))
 		try {
-			when (lu.handleMultiMC(pf, gson)) {
-				LauncherUtils.LauncherStatus.CANCELLED -> cancelled = true
-				LauncherUtils.LauncherStatus.NOT_FOUND -> Log.info("MultiMC not detected")
-				else -> {}
+			if (!transaction.verifyOnly()) {
+				val status = lu.handleMultiMC(pf, gson)
+				if (status == LauncherUtils.LauncherStatus.CANCELLED) cancelled = true
+				if (status == LauncherUtils.LauncherStatus.NOT_FOUND) Log.info("MultiMC not detected")
 			}
 			handleCancellation()
 		} catch (e: Exception) {
@@ -138,7 +155,11 @@ class UpdateManager internal constructor(private val opts: Options, val ui: IUse
 		ui.submitProgress(InstallProgress("Checking local files..."))
 
 		// If the side changes, invalidate EVERYTHING (even when the index hasn't changed)
-		val invalidateAll = opts.side != manifest.cachedSide
+		val invalidateAll = opts.side != manifest.cachedSide || transaction.checking()
+		// Snapshot before tasks mutate the cache; hash only files about to change.
+		val previous = manifest.cachedFiles.values.mapNotNull { file ->
+			file.cachedLocation?.nioPath?.toAbsolutePath()?.normalize()?.let { it to (file.linkedFileHash ?: file.hash) }
+		}.toMap()
 		val invalidatedUris: MutableList<PackwizFilePath> = ArrayList()
 		if (!invalidateAll) {
 			// Invalidation checking must be done here, as it must happen before pack/index hashes are checked
@@ -173,6 +194,7 @@ class UpdateManager internal constructor(private val opts: Options, val ui: IUse
 					ui.awaitOptionalButton(false, opts.timeout)
 				}
 				if (!ui.optionsButtonPressed) {
+					lu.applyPending()
 					return
 				}
 			}
@@ -201,20 +223,36 @@ class UpdateManager internal constructor(private val opts: Options, val ui: IUse
 		handleCancellation()
 
 
-		// If there were errors, don't write the manifest/index hashes, to ensure they are rechecked later
-		if (errorsOccurred) {
-			manifest.indexFileHash = null
-			manifest.packFileHash = null
-		} else {
-			manifest.packFileHash = packFileSource.hash
+		if (retry) {
+			clientHolder.close()
+			ui.submitProgress(InstallProgress("Checking the pack again…"))
+			return
 		}
+		manifest.packFileHash = packFileSource.hash
 
 		manifest.cachedSide = opts.side
 		try {
-			Files.newBufferedWriter(opts.manifestFile.nioPath, StandardCharsets.UTF_8).use { writer -> gson.toJson(manifest, writer) }
+			manifest.cachedFiles.values.forEach { it.cachedLocation?.let { location -> transaction.retain(location.nioPath) } }
+			for (path in transaction.changes()) {
+				if (!Files.isRegularFile(path)) continue
+				val expected = previous[path]
+				if (expected == null) {
+					transaction.modified(path)
+				} else {
+					val actual = expected.type.source(Files.newInputStream(path).source())
+					actual.buffer().use { it.readAll(blackholeSink()) }
+					if (actual.hash != expected) transaction.modified(path)
+				}
+			}
+			val count = transaction.changes().size
+			val files = if (count == 1) "1 file" else "$count files"
+			ui.submitProgress(InstallProgress(if (transaction.verifyOnly()) "Verification complete: $files would change" else "Applying changes to $files"))
+			transaction.commit(opts.manifestFile.nioPath, gson.toJson(manifest).toByteArray(StandardCharsets.UTF_8))
 		} catch (e: IOException) {
-			ui.showErrorAndExit("Failed to save local manifest file", e)
+			transaction.report("failed")
+			ui.showErrorAndExit("Could not commit the pack update", e)
 		}
+		lu.applyPending()
 	}
 
 	private fun processIndex(indexUri: PackwizPath<*>, indexHash: Hash<*>, hashFormat: HashFormat<*>, manifest: ManifestFile, invalidatedFiles: List<PackwizFilePath>, invalidateAll: Boolean, clientHolder: ClientHolder) {
@@ -262,12 +300,8 @@ class UpdateManager internal constructor(private val opts: Options, val ui: IUse
 			val (uri, file) = it.next()
 			if (file.cachedLocation != null) {
 				if (indexFile.files.none { it.file.rebase(opts.packFolder) == uri }) { // File has been removed from the index
-					try {
-						Files.deleteIfExists(file.cachedLocation!!.nioPath)
-					} catch (e: IOException) {
-						Log.warn("Failed to delete file removed from index", e)
-					}
-					Log.info("Deleted ${file.cachedLocation!!.filename} (removed from pack)")
+					transaction.remove(file.cachedLocation!!.nioPath)
+					Log.info("Scheduled removal of ${file.cachedLocation!!.filename} (removed from pack)")
 					it.remove()
 				}
 			}
@@ -285,7 +319,7 @@ class UpdateManager internal constructor(private val opts: Options, val ui: IUse
 		}
 		val tasks = createTasksFromIndex(indexFile, opts.side)
 		if (invalidateAll) {
-			Log.info("Side changed, invalidating all mods")
+			Log.info("Side changed or verification requested; checking all files")
 		}
 		tasks.forEach{ f ->
 			// TODO: should linkedfile be checked as well? should this be done in the download section?
@@ -311,9 +345,12 @@ class UpdateManager internal constructor(private val opts: Options, val ui: IUse
 
 		val failedTaskDetails = tasks.asSequence().map(DownloadTask::exceptionDetails).filterNotNull().toList()
 		if (failedTaskDetails.isNotEmpty()) {
-			errorsOccurred = true
+			transaction.report("metadata-failed")
 			when (ui.showExceptions(failedTaskDetails, tasks.size, true)) {
-				ExceptionListResult.CONTINUE -> {}
+				ExceptionListResult.CONTINUE -> {
+					retry = true
+					return
+				}
 				ExceptionListResult.CANCEL -> {
 					cancelled = true
 					return
@@ -374,7 +411,7 @@ class UpdateManager internal constructor(private val opts: Options, val ui: IUse
 		val completionService: CompletionService<DownloadTask> = ExecutorCompletionService(threadPool)
 		tasks.forEach { t ->
 			completionService.submit {
-				t.download(opts.packFolder, clientHolder)
+				t.download(opts.packFolder, clientHolder, transaction)
 				t
 			}
 		}
@@ -400,11 +437,11 @@ class UpdateManager internal constructor(private val opts: Options, val ui: IUse
 
 			val exDetails = task.exceptionDetails
 			val progress = if (exDetails != null) {
-				"Failed to download ${exDetails.name}: ${exDetails.exception.message}"
+				"Couldn’t download ${exDetails.name}"
 			} else {
 				when (task.completionStatus) {
 					DownloadTask.CompletionStatus.INCOMPLETE -> "${task.name} pending (you should never see this...)"
-					DownloadTask.CompletionStatus.DOWNLOADED -> "Downloaded ${task.name}"
+					DownloadTask.CompletionStatus.DOWNLOADED -> if (transaction.verifyOnly()) "Needs an update: ${task.name}" else "Downloaded ${task.name}"
 					DownloadTask.CompletionStatus.ALREADY_EXISTS_CACHED -> "${task.name} already exists (cached)"
 					DownloadTask.CompletionStatus.ALREADY_EXISTS_VALIDATED -> "${task.name} already exists (validated)"
 					DownloadTask.CompletionStatus.SKIPPED_DISABLED -> "Skipped ${task.name} (disabled)"
@@ -418,7 +455,7 @@ class UpdateManager internal constructor(private val opts: Options, val ui: IUse
 			if (ui.cancelButtonPressed) { // Stop all tasks, don't launch the game (it's in an invalid state!)
 				// TODO: close client holder in more places?
 				clientHolder.close()
-				threadPool.shutdown()
+				threadPool.shutdownNow()
 				cancelled = true
 				return
 			}
@@ -429,9 +466,9 @@ class UpdateManager internal constructor(private val opts: Options, val ui: IUse
 
 		val failedTasks2ElectricBoogaloo = tasks.asSequence().map(DownloadTask::exceptionDetails).filterNotNull().toList()
 		if (failedTasks2ElectricBoogaloo.isNotEmpty()) {
-			errorsOccurred = true
-			when (ui.showExceptions(failedTasks2ElectricBoogaloo, tasks.size, false)) {
-				ExceptionListResult.CONTINUE -> {}
+			transaction.report("download-failed")
+			when (ui.showExceptions(failedTasks2ElectricBoogaloo, tasks.size, true)) {
+				ExceptionListResult.CONTINUE -> retry = true
 				ExceptionListResult.CANCEL -> cancelled = true
 				ExceptionListResult.IGNORE -> cancelledStartGame = true
 			}
@@ -453,6 +490,7 @@ class UpdateManager internal constructor(private val opts: Options, val ui: IUse
 		}
 
 		// Resolve CurseForge metadata
+		if (transaction.verifyOnly()) return ResolveResult.SUCCESS
 		val cfFiles = nonFailedFirstTasks.asSequence().filter { !it.alreadyUpToDate }
 			.filter(DownloadTask::correctSide)
 			.map { it.metadata }
@@ -462,7 +500,6 @@ class UpdateManager internal constructor(private val opts: Options, val ui: IUse
 			ui.submitProgress(InstallProgress("Resolving CurseForge metadata..."))
 			val resolveFailures = resolveCfMetadata(cfFiles, opts.packFolder, clientHolder)
 			if (resolveFailures.isNotEmpty()) {
-				errorsOccurred = true
 				return when (ui.showExceptions(resolveFailures, cfFiles.size, true)) {
 					ExceptionListResult.CONTINUE -> {
 						ResolveResult.RETRY

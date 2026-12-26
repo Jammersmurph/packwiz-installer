@@ -1,6 +1,44 @@
 # packwiz-installer
 An installer for launching packwiz modpacks with MultiMC. You'll need [the bootstrapper](https://github.com/comp500/packwiz-installer-bootstrap/releases) to actually use this.
 
+## Installation reliability
+
+### If an update stops
+
+The dialog explains what happened and what to do next. **Show details** expands
+the technical information; **Hide details** collapses it. Review the details for
+private URLs and local paths before sharing them.
+
+- **Try again** retries the update after a download failure. It reloads the pack
+  and rechecks installed files. You may be asked to confirm new optional choices again.
+- **Skip update**, when available, lets the launcher continue without applying
+  this update. A multiplayer server may require the newer version.
+- **Close** stops this installer attempt. The launcher decides whether to keep
+  starting the game. For errors without a retry button, fix the issue and relaunch.
+
+### Recovery and maintenance
+
+Pack files and the local manifest are staged under the installation root.
+An exclusive `.packupdater/lock` protects against overlapping installs by
+participating engines. An interrupted commit rolls back at the start of the
+next run. Keep `.packupdater/transaction` intact for recovery. Approved MultiMC
+changes are a separate write following a successful pack update.
+
+For a one-time check, put `verify` in `<pack-folder>/.packupdater/request`.
+The installer compares against the current pack without installing payloads
+or changing the manifest. `repair` forces a full check and applies the current
+pack, including any updates. Both still require pack metadata. On success the
+request is consumed. The normal cached startup path remains the default.
+
+`.packupdater/last-update.properties` lists proposed or completed changes.
+Edited files scheduled for replacement or deletion are copied to a
+`local-<id>` directory under `.packupdater` before commit. Backups are retained
+until manually removed. `.packupdater/support.properties` is a shareable
+summary without paths, URLs or log contents.
+
+The Java 8 `dev.packupdater.sync.InstallTransaction` source is also shipped by
+the PackUpdater direct engine. Keep the two copies and journal format in sync.
+
 ## Desktop interface
 
 The installer uses a dark purple Swing interface with PackUpdater logo branding and a fixed-size
@@ -31,7 +69,7 @@ JAVA_HOME=/path/to/jdk-17 ./gradlew previewGui
 This runs a simulated installation and provides buttons to preview optional mods
 and download errors. It does not download mods or change an installation. Try
 expanding the activity log, searching and toggling mods,
-and selecting a failed file to inspect its details. The preview closes
+and using **Show details** to expand a plain-language error message. The preview closes
 automatically when the simulated update finishes, just like the real installer;
 Cancel closes it early. The normal installer still uses the bootstrapper.
 
@@ -39,7 +77,8 @@ Cancel closes it early. The normal installer still uses the bootstrapper.
 
 `./gradlew bootstrapGuiTest` loads the final, shrunk installer JAR in an isolated
 class loader, matching the bootstrapper rather than the development class path.
-It checks UI delegates and fonts and fails on GUI initialization errors. This
+It verifies the packaged update classes even without a display. With a display,
+it checks UI delegates and fonts and fails on GUI initialization errors. This
 check also runs during `build` (with a display, or under `xvfb-run` on Linux).
 CI builds on Java 8 and additionally runs this packaged-GUI check on Java 21.
 

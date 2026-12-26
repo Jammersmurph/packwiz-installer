@@ -8,9 +8,32 @@ import link.infra.packwiz.installer.metadata.PackFile
 import link.infra.packwiz.installer.ui.IUserInterface
 import link.infra.packwiz.installer.util.Log
 import kotlin.io.path.reader
-import kotlin.io.path.writeText
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.nio.file.AtomicMoveNotSupportedException
 
 class LauncherUtils internal constructor(private val opts: UpdateManager.Options, val ui: IUserInterface) {
+	private var pendingManifest: String? = null
+
+	// The launcher lives outside the managed pack. Only publish its edit after
+	// a successful pack update; a failed launcher write is retried on next start.
+	fun applyPending() {
+		val contents = pendingManifest ?: return
+		val target = (opts.multimcFolder / "mmc-pack.json").nioPath.toAbsolutePath()
+		val temp = Files.createTempFile(target.parent, "mmc-pack-", ".tmp")
+		try {
+			Files.write(temp, contents.toByteArray())
+			try {
+				Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+			} catch (e: AtomicMoveNotSupportedException) {
+				Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING)
+			}
+			pendingManifest = null
+			Log.info("Updated mmc-pack.json based on version metadata")
+		} finally {
+			Files.deleteIfExists(temp)
+		}
+	}
 	enum class LauncherStatus {
 		SUCCESSFUL,
 		NO_CHANGES,
@@ -131,8 +154,7 @@ class LauncherUtils internal constructor(private val opts: UpdateManager.Options
 				else -> {}
 			}
 
-			manifestPath.nioPath.writeText(gson.toJson(multimcManifest))
-			Log.info("Successfully updated mmc-pack.json based on version metadata")
+			pendingManifest = gson.toJson(multimcManifest)
 
 			return LauncherStatus.SUCCESSFUL
 		}

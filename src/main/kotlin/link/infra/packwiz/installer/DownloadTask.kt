@@ -11,13 +11,12 @@ import link.infra.packwiz.installer.target.path.PackwizFilePath
 import link.infra.packwiz.installer.ui.data.ExceptionDetails
 import link.infra.packwiz.installer.ui.data.IOptionDetails
 import link.infra.packwiz.installer.util.Log
-import okio.Buffer
-import okio.HashingSink
+import dev.packupdater.sync.InstallTransaction
+import okio.sink
 import okio.blackholeSink
 import okio.buffer
 import java.io.IOException
 import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 
 internal class DownloadTask private constructor(val metadata: IndexFile.File, val index: IndexFile, private val downloadSide: Side) : IOptionDetails {
 	var cachedFile: ManifestFile.File? = null
@@ -189,7 +188,7 @@ internal class DownloadTask private constructor(val metadata: IndexFile.File, va
 		}
 	}
 
-	fun download(packFolder: PackwizFilePath, clientHolder: ClientHolder) {
+	fun download(packFolder: PackwizFilePath, clientHolder: ClientHolder, transaction: InstallTransaction) {
 		if (err != null) return
 
 		// Exclude wrong-side and optional false files
@@ -198,13 +197,14 @@ internal class DownloadTask private constructor(val metadata: IndexFile.File, va
 				if (it.cachedLocation != null) {
 					// Ensure wrong-side or optional false files are removed
 					try {
-						completionStatus = if (Files.deleteIfExists(it.cachedLocation!!.nioPath)) {
+						completionStatus = if (transaction.remove(it.cachedLocation!!.nioPath)) {
 							if (correctSide()) { CompletionStatus.DELETED_DISABLED } else { CompletionStatus.DELETED_WRONG_SIDE }
 						} else {
 							if (correctSide()) { CompletionStatus.SKIPPED_DISABLED } else { CompletionStatus.SKIPPED_WRONG_SIDE }
 						}
 					} catch (e: IOException) {
-						Log.warn("Failed to delete file", e)
+						err = e
+						return
 					}
 				} else {
 					completionStatus =
@@ -241,49 +241,32 @@ internal class DownloadTask private constructor(val metadata: IndexFile.File, va
 				fileHashFormat = metadata.hashFormat(index)
 			}
 
-			val src = metadata.getSource(clientHolder)
-			val fileSource = fileHashFormat.source(src)
-			val data = Buffer()
-
-			// Read all the data into a buffer (very inefficient for large files! but allows rollback if hash check fails)
-			// TODO: should we instead rename the existing file, then stream straight to the file and rollback from the renamed file?
-			fileSource.buffer().use {
-				it.readAll(data)
-			}
-
-			if (hash == fileSource.hash) {
-				// isDirectory follows symlinks, but createDirectories doesn't
-				try {
-					Files.createDirectories(destPath.parent.nioPath)
-				} catch (e: java.nio.file.FileAlreadyExistsException) {
-					if (!Files.isDirectory(destPath.parent.nioPath)) {
-						throw e
+			val staged = transaction.stage(destPath.nioPath)
+			if (!transaction.verifyOnly()) {
+				for (attempt in 0..2) {
+					try {
+						val source = fileHashFormat.source(metadata.getSource(clientHolder))
+						source.buffer().use { input ->
+							Files.newOutputStream(staged).sink().use { input.readAll(it) }
+						}
+						if (hash != source.hash) throw IOException("Hash mismatch for ${destPath.filename}: expected $hash, got ${source.hash}")
+						break
+					} catch (e: Exception) {
+						val transient = when (e) {
+							is RequestException.Response.HTTP.ErrorCode -> e.res.code in listOf(408, 429, 500, 502, 503, 504)
+							is RequestException.Internal.HTTP.RequestFailed, is java.net.SocketException, is java.net.SocketTimeoutException -> true
+							else -> false
+						}
+						if (!transient || attempt == 2) throw e
+						transaction.retried()
+						Thread.sleep(250L shl attempt)
 					}
 				}
-				Files.copy(data.inputStream(), destPath.nioPath, StandardCopyOption.REPLACE_EXISTING)
-				data.clear()
-			} else {
-				// TODO: move println to something visible in the error window
-				println("Invalid hash for " + metadata.destURI.toString())
-				println("Calculated: " + fileSource.hash)
-				println("Expected:   $hash")
-				// Attempt to get the SHA256 hash
-				val sha256 = HashingSink.sha256(blackholeSink())
-				data.readAll(sha256)
-				println("SHA256 hash value: " + sha256.hash)
-				err = Exception("Hash invalid!")
-				data.clear()
-				return
 			}
 			cachedFile?.cachedLocation?.let {
 				if (destPath != it) {
 					// Delete old file if location changes
-					try {
-						Files.delete(cachedFile!!.cachedLocation!!.nioPath)
-					} catch (e: IOException) {
-						// Continue, as it was probably already deleted?
-						// TODO: log it
-					}
+					transaction.remove(it.nioPath)
 				}
 			}
 		} catch (e: Exception) {

@@ -1,179 +1,136 @@
 package link.infra.packwiz.installer.ui.gui
 
-import link.infra.packwiz.installer.util.Log
-import link.infra.packwiz.installer.ui.IUserInterface
+import link.infra.packwiz.installer.request.RequestException
+import link.infra.packwiz.installer.ui.IUserInterface.ExceptionListResult
 import link.infra.packwiz.installer.ui.data.ExceptionDetails
-import java.awt.BorderLayout
-import java.awt.Desktop
+import java.awt.*
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
-import java.io.IOException
-import java.io.PrintWriter
-import java.io.StringWriter
-import java.net.URI
-import java.net.URISyntaxException
+import java.net.*
+import java.nio.file.AccessDeniedException
 import java.util.concurrent.CompletableFuture
 import javax.swing.*
-import javax.swing.border.EmptyBorder
 
-class ExceptionListWindow(eList: List<ExceptionDetails>, future: CompletableFuture<IUserInterface.ExceptionListResult>, numTotal: Int, allowsIgnore: Boolean, parentWindow: JFrame?) : JDialog(parentWindow, "Failed file downloads", true) {
-	private val lblExceptionStacktrace: JTextArea
+internal data class Guidance(val heading: String, val advice: String)
 
-	private class ExceptionListModel(private val details: List<ExceptionDetails>) : AbstractListModel<String>() {
-		override fun getSize() = details.size
-		override fun getElementAt(index: Int) = details[index].name
-		fun getExceptionAt(index: Int) = details[index].exception
+internal fun guidance(error: Throwable, context: String = ""): Guidance {
+	val causes = generateSequence(error) { it.cause }.take(12).toList()
+	val text = (context + " " + causes.joinToString(" ") { it.message.orEmpty() }).lowercase()
+	val status = causes.filterIsInstance<RequestException.Response.HTTP>().firstOrNull()?.res?.code
+	return when {
+		context == "Launch options" ->
+			Guidance("The installer couldn’t start", "Check the installer options in your launcher. If you didn’t set them up, ask the pack author for help.")
+		"hash mismatch" in text || "invalid mod file hash" in text || "hash is invalid" in text ->
+			Guidance("A file didn’t match the pack", "The update stopped before installing the file. Try again. If this keeps happening, ask the pack author to check the download.")
+		"another pack update" in text ->
+			Guidance("Another update is running", "Wait for the other installer to finish, then launch the pack again.")
+		"no space left" in text || "not enough space" in text ->
+			Guidance("There’s not enough disk space", "Free up space on the drive where Minecraft is installed, then try again.")
+		causes.any { it is AccessDeniedException } || "permission denied" in text || "used by another process" in text ->
+			Guidance("A file couldn’t be changed", "Close other copies of Minecraft and check that you can write to the pack folder. Then try again.")
+		status == 404 || causes.any { it is RequestException.Response.File.FileNotFound } ->
+			Guidance("A pack file is missing", "Ask the pack author to check the file or download link. Try again after it’s been restored.")
+		status == 403 || status == 401 ->
+			Guidance("The download needs permission", "Check that you have access to this pack. If you’re unsure, ask the pack author for help.")
+		status == 429 || (status != null && status >= 500) ->
+			Guidance("The download server is busy", "Wait a few minutes, then try again.")
+		causes.any { it is UnknownHostException || it is SocketException || it is SocketTimeoutException } ||
+			"timed out" in text || "connection timeout" in text ->
+			Guidance("The download was interrupted", "Check your internet connection, then try again. If you’re online, the server may be temporarily unavailable.")
+		"manifest" in text || "parse" in text ->
+			Guidance("The installer couldn’t read the pack", "Try launching again. If the problem continues, share the details with the pack author before changing any files.")
+		else -> Guidance("The update couldn’t finish", "Try again. If the problem continues, open the details and share them with the pack author.")
 	}
+}
 
-	private fun openUrl(url: String) {
-		try {
-			if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
-				Desktop.getDesktop().browse(URI(url))
-			} else {
-				val process = Runtime.getRuntime().exec(arrayOf("xdg-open", url));
-				val exitValue = process.waitFor()
-				if (exitValue > 0) {
-					Log.warn("Failed to open $url: xdg-open exited with code $exitValue")
+class ExceptionListWindow(
+	errors: List<ExceptionDetails>,
+	future: CompletableFuture<ExceptionListResult>,
+	numTotal: Int,
+	allowsIgnore: Boolean,
+	parentWindow: JFrame?,
+	private val fatal: Boolean = false
+) : JDialog(parentWindow, "PackUpdater", true) {
+	init {
+		defaultCloseOperation = DISPOSE_ON_CLOSE
+		val first = errors.first()
+		val links = errors.mapNotNull { it.modUrl }.distinct()
+		val advice = if (links.isNotEmpty()) Guidance("Some mods need a manual download",
+			"Open the mod pages, download the missing files into the pack’s mods folder, then try again.")
+		else guidance(first.exception, if (fatal) first.name else "")
+		val panel = JPanel(BorderLayout(0, 16)).apply { border = InstallerTheme.padding(22) }
+		contentPane = panel
+		val summary = JPanel(BorderLayout(0, 10))
+		summary.add(InstallerTheme.heading(advice.heading, 21f), BorderLayout.NORTH)
+		summary.add(JTextArea(advice.advice, 0, 36).apply {
+			font = UIManager.getFont("Label.font")
+			lineWrap = true
+			wrapStyleWord = true
+			isEditable = false
+			isOpaque = false
+			isFocusable = false
+			setSize(preferredSize.width, Short.MAX_VALUE.toInt())
+		}, BorderLayout.CENTER)
+		if (!fatal) {
+			val label = if (errors.size == 1) "File: ${first.name.take(55)}" else "${errors.size} of $numTotal files need attention"
+			summary.add(InstallerTheme.caption(label), BorderLayout.SOUTH)
+		}
+		panel.add(summary, BorderLayout.NORTH)
+		val trace = JTextArea(11, 40).apply {
+			isEditable = false
+			font = Font(Font.MONOSPACED, Font.PLAIN, 12)
+			border = InstallerTheme.padding(10)
+			accessibleContext.accessibleName = "Technical details"
+		}
+		val details = JScrollPane(trace).apply { isVisible = false }
+		panel.add(details, BorderLayout.CENTER)
+		val actions = JPanel(BorderLayout(12, 0))
+		actions.add(JButton("Show details").apply {
+			addActionListener {
+				if (trace.text.isEmpty()) {
+					trace.text = errors.joinToString("\n\n") { "${it.name}\n${it.modUrl.orEmpty()}\n${it.exception.stackTraceToString()}" }
+					trace.caretPosition = 0
+				}
+				details.isVisible = !details.isVisible
+				text = if (details.isVisible) "Hide details" else "Show details"
+				pack()
+				setLocationRelativeTo(parentWindow)
+			}
+		}, BorderLayout.WEST)
+		fun finish(result: ExceptionListResult) {
+			future.complete(result)
+			dispose()
+		}
+		val buttons = JPanel(FlowLayout(FlowLayout.RIGHT, 6, 0))
+		if (links.isNotEmpty()) buttons.add(JButton("Open mod pages").apply {
+			addActionListener {
+				CompletableFuture.runAsync {
+					try {
+						links.map(::URI).filter { it.scheme in listOf("https", "http") }.forEach { Desktop.getDesktop().browse(it) }
+					} catch (_: Exception) {
+						EventQueue.invokeLater { text = "See links in details" }
+					}
 				}
 			}
-		} catch (e: IOException) {
-			Log.warn("Failed to open $url", e)
-		} catch (e: URISyntaxException) {
-			Log.warn("Failed to open $url", e)
-		}
-	}
-
-	/**
-	 * Create the dialog.
-	 */
-	init {
-		setBounds(100, 100, 920, 500)
-		minimumSize = java.awt.Dimension(860, 400)
-		setLocationRelativeTo(parentWindow)
-
-		contentPane.apply {
-			layout = BorderLayout()
-
-			// Error panel
-			add(JPanel().apply {
-				border = InstallerTheme.padding(16)
-				add(InstallerTheme.heading("Some downloads need attention", 20f).apply {
-					icon = UIManager.getIcon("OptionPane.warningIcon")
-				})
-			}, BorderLayout.NORTH)
-
-			// Content panel
-			add(JPanel().apply {
-				border = EmptyBorder(5, 5, 5, 5)
-				layout = BorderLayout(0, 0)
-
-				add(JSplitPane().apply {
-					resizeWeight = 0.3
-
-					lblExceptionStacktrace = JTextArea("Select a file")
-					lblExceptionStacktrace.background = UIManager.getColor("List.background")
-					lblExceptionStacktrace.isOpaque = true
-					lblExceptionStacktrace.wrapStyleWord = true
-					lblExceptionStacktrace.lineWrap = true
-					lblExceptionStacktrace.isEditable = false
-					lblExceptionStacktrace.isFocusable = true
-					lblExceptionStacktrace.font = UIManager.getFont("Label.font")
-					lblExceptionStacktrace.border = EmptyBorder(5, 5, 5, 5)
-
-					rightComponent = JScrollPane(lblExceptionStacktrace)
-
-					leftComponent = JScrollPane(JList<String>().apply {
-						selectionMode = ListSelectionModel.SINGLE_SELECTION
-						border = EmptyBorder(5, 5, 5, 5)
-						val listModel = ExceptionListModel(eList)
-						model = listModel
-						addListSelectionListener {
-							val i = selectedIndex
-							if (i > -1) {
-								val sw = StringWriter()
-								listModel.getExceptionAt(i).printStackTrace(PrintWriter(sw))
-								lblExceptionStacktrace.text = sw.toString()
-								// Scroll to the top
-								lblExceptionStacktrace.caretPosition = 0
-							} else {
-								lblExceptionStacktrace.text = "Select a file"
-							}
-						}
-					})
-				})
-			}, BorderLayout.CENTER)
-
-			// Button pane
-			add(JPanel().apply {
-				layout = BorderLayout(0, 0)
-
-				// Right buttons
-				add(JPanel().apply {
-					add(InstallerTheme.primary(JButton("Continue")).apply {
-						toolTipText = "Attempt to continue installing, excluding the failed downloads"
-						addActionListener {
-							future.complete(IUserInterface.ExceptionListResult.CONTINUE)
-							this@ExceptionListWindow.dispose()
-						}
-					})
-
-					add(JButton("Cancel launch").apply {
-						toolTipText = "Stop launching the game"
-						addActionListener {
-							future.complete(IUserInterface.ExceptionListResult.CANCEL)
-							this@ExceptionListWindow.dispose()
-						}
-					})
-
-					add(JButton("Ignore update").apply {
-						toolTipText = "Start the game without attempting to update"
-						isEnabled = allowsIgnore
-						addActionListener {
-							future.complete(IUserInterface.ExceptionListResult.IGNORE)
-							this@ExceptionListWindow.dispose()
-						}
-					})
-
-					val missingMods = eList.filter { it.modUrl != null }.map { it.modUrl!! }.toSet()
-
-					if (!missingMods.isEmpty()) {
-						add(JButton("Open missing mods").apply {
-							toolTipText = "Open missing mods in your browser"
-							addActionListener {
-								missingMods.forEach {
-									openUrl(it)
-								}
-							}
-						})
-					}
-				}, BorderLayout.EAST)
-
-				// Errored label
-				add(JLabel(eList.size.toString() + "/" + numTotal + " errored").apply {
-					horizontalAlignment = SwingConstants.CENTER
-				}, BorderLayout.CENTER)
-
-				// Left buttons
-				add(JPanel().apply {
-					add(JButton("Report issue").apply {
-						addActionListener {
-							openUrl("https://github.com/packwiz/packwiz-installer/issues/new")
-						}
-					})
-				}, BorderLayout.WEST)
-			}, BorderLayout.SOUTH)
-		}
-
-		addWindowListener(object : WindowAdapter() {
-			override fun windowClosing(e: WindowEvent) {
-				future.complete(IUserInterface.ExceptionListResult.CANCEL)
-			}
-
-			override fun windowClosed(e: WindowEvent) {
-				// Just in case closing didn't get triggered - if something else called dispose() the
-				// future will have already completed
-				future.complete(IUserInterface.ExceptionListResult.CANCEL)
-			}
 		})
+		if (allowsIgnore) buttons.add(JButton("Skip update").apply {
+			addActionListener { finish(ExceptionListResult.IGNORE) }
+		})
+		val close = JButton("Close").apply { addActionListener { finish(ExceptionListResult.CANCEL) } }
+		buttons.add(close)
+		val primary = if (fatal) close else JButton("Try again").apply {
+			addActionListener { finish(ExceptionListResult.CONTINUE) }
+			buttons.add(this)
+		}
+		rootPane.defaultButton = InstallerTheme.primary(primary)
+		actions.add(buttons, BorderLayout.EAST)
+		panel.add(actions, BorderLayout.SOUTH)
+		rootPane.registerKeyboardAction({ finish(ExceptionListResult.CANCEL) },
+			KeyStroke.getKeyStroke("ESCAPE"), JComponent.WHEN_IN_FOCUSED_WINDOW)
+		addWindowListener(object : WindowAdapter() {
+			override fun windowClosed(e: WindowEvent) { future.complete(ExceptionListResult.CANCEL) }
+		})
+		pack()
+		setLocationRelativeTo(parentWindow)
 	}
 }

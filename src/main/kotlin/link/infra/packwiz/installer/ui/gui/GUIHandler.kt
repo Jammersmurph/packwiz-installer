@@ -87,39 +87,13 @@ class GUIHandler : IUserInterface {
 	}
 
 	override fun showErrorAndExit(message: String, e: Exception?): Nothing {
-		val buttons = arrayOf("Quit", if (firstInstall) "Continue without installing" else "Continue without updating")
-		if (e != null) {
-			Log.fatal(message, e)
-			EventQueue.invokeAndWait {
-				val result = JOptionPane.showOptionDialog(frmPackwizlauncher,
-					"$message: $e",
-					title,
-					JOptionPane.YES_NO_OPTION, JOptionPane.ERROR_MESSAGE, null, buttons, buttons[0])
-				if (result == 1) {
-					Log.info("User selected to continue without installing/updating, exiting with code 0...")
-					exitProcess(0)
-				} else {
-					Log.info("User selected to quit, exiting with code 1...")
-					exitProcess(1)
-				}
-			}
-		} else {
-			Log.fatal(message)
-			EventQueue.invokeAndWait {
-				val result = JOptionPane.showOptionDialog(frmPackwizlauncher,
-					message,
-					title,
-					JOptionPane.YES_NO_OPTION, JOptionPane.ERROR_MESSAGE, null, buttons, buttons[0])
-				if (result == 1) {
-					Log.info("User selected to continue without installing/updating, exiting with code 0...")
-					exitProcess(0)
-				} else {
-					Log.info("User selected to quit, exiting with code 1...")
-					exitProcess(1)
-				}
-			}
+		if (e != null) Log.fatal(message, e) else Log.fatal(message)
+		val result = CompletableFuture<IUserInterface.ExceptionListResult>()
+		EventQueue.invokeAndWait {
+			ExceptionListWindow(listOf(ExceptionDetails(message, e ?: Exception(message))), result,
+				1, !firstInstall, frmPackwizlauncher, fatal = true).isVisible = true
 		}
-		exitProcess(1)
+		exitProcess(if (result.getNow(IUserInterface.ExceptionListResult.CANCEL) == IUserInterface.ExceptionListResult.IGNORE) 0 else 1)
 	}
 
 	override fun submitProgress(progress: InstallProgress) {
@@ -163,7 +137,7 @@ class GUIHandler : IUserInterface {
 	override fun showExceptions(exceptions: List<ExceptionDetails>, numTotal: Int, allowsIgnore: Boolean): ExceptionListResult {
 		val future = CompletableFuture<ExceptionListResult>()
 		EventQueue.invokeLater {
-			ExceptionListWindow(exceptions, future, numTotal, allowsIgnore, frmPackwizlauncher).apply {
+			ExceptionListWindow(exceptions, future, numTotal, allowsIgnore && !firstInstall, frmPackwizlauncher).apply {
 				defaultCloseOperation = JDialog.DISPOSE_ON_CLOSE
 				isVisible = true
 			}

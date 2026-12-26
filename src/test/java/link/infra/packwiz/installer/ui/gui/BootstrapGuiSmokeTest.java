@@ -38,6 +38,13 @@ public final class BootstrapGuiSmokeTest {
 			}
 			System.out.println("Packaged installer version matches " + args[1]);
 		}
+		// R8 transforms bytecode after unit tests. Force JVM verification even in headless CI.
+		try (URLClassLoader loader = new URLClassLoader(
+				new URL[] { new File(args[0]).toURI().toURL() }, BootstrapGuiSmokeTest.class.getClassLoader())) {
+			for (String name : Arrays.asList("UpdateManager", "DownloadTask", "LauncherUtils")) {
+				Class.forName("link.infra.packwiz.installer." + name, true, loader);
+			}
+		}
 		if (GraphicsEnvironment.isHeadless()) {
 			System.out.println("SKIPPED bootstrap GUI smoke test: a display is required (use xvfb-run).");
 			return;

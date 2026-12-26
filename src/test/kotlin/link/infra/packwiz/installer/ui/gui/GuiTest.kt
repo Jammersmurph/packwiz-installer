@@ -182,15 +182,24 @@ class GuiTest {
 		} finally { dialog.dispose() }
 	}
 
-	@Test fun errorsShowDetailsAndContinue() = onUi { handler ->
+	@Test fun errorsExplainFirstAndRevealDetailsOnlyOnRequest() = onUi { handler ->
 		val result = CompletableFuture<IUserInterface.ExceptionListResult>()
-		val dialog = ExceptionListWindow(listOf(ExceptionDetails("Test mod", Exception("Test failure"))), result, 5, false, handler.window)
+		val dialog = ExceptionListWindow(listOf(ExceptionDetails("Test mod", Exception("Hash mismatch: technical text"))), result, 5, false, handler.window)
 		try {
 			val children = components(dialog)
-			children.filterIsInstance<JList<*>>().single().selectedIndex = 0
-			assertTrue(children.filterIsInstance<JTextArea>().single().text.contains("Test failure"))
-			assertFalse(children.filterIsInstance<JButton>().single { it.text == "Ignore update" }.isEnabled)
-			children.filterIsInstance<JButton>().single { it.text == "Continue" }.doClick()
+			val areas = children.filterIsInstance<JTextArea>()
+			assertTrue(areas.none { it.text.contains("technical text") })
+			assertTrue(areas.any { it.text.contains("pack author") })
+			val buttons = children.filterIsInstance<JButton>()
+			assertFalse(buttons.any { it.text == "Skip update" })
+			val toggle = buttons.single { it.text == "Show details" }
+			val height = dialog.height
+			toggle.doClick()
+			assertTrue(dialog.height > height)
+			assertTrue(areas.any { it.text.contains("technical text") })
+			toggle.doClick()
+			assertEquals(height, dialog.height)
+			buttons.single { it.text == "Try again" }.doClick()
 			assertEquals(IUserInterface.ExceptionListResult.CONTINUE, result.get())
 		} finally { dialog.dispose() }
 	}

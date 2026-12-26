@@ -8,6 +8,8 @@ import link.infra.packwiz.installer.target.path.PackwizFilePath
 import link.infra.packwiz.installer.ui.cli.CLIHandler
 import link.infra.packwiz.installer.ui.gui.GUIHandler
 import link.infra.packwiz.installer.ui.gui.InstallerTheme
+import link.infra.packwiz.installer.ui.gui.ExceptionListWindow
+import link.infra.packwiz.installer.ui.data.ExceptionDetails
 import link.infra.packwiz.installer.ui.wrap
 import link.infra.packwiz.installer.util.Log
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -20,7 +22,7 @@ import java.awt.EventQueue
 import java.awt.GraphicsEnvironment
 import java.net.URI
 import java.nio.file.Paths
-import javax.swing.JOptionPane
+import java.util.concurrent.CompletableFuture
 import kotlin.system.exitProcess
 
 @Suppress("unused")
@@ -45,8 +47,8 @@ class Main(args: Array<String>) {
 					} catch (ignored: Exception) {
 						// Ignore the exceptions, just continue using the ugly L&F
 					}
-					JOptionPane.showMessageDialog(null, "Failed to parse command line arguments: $e",
-						"packwiz-installer", JOptionPane.ERROR_MESSAGE)
+					ExceptionListWindow(listOf(ExceptionDetails("Launch options", e)), CompletableFuture(),
+						1, false, null, fatal = true).isVisible = true
 				}
 			}
 			exitProcess(1)
@@ -156,9 +158,8 @@ class Main(args: Array<String>) {
 			Log.fatal("Error from main", e)
 			if (guiEnabled) {
 				EventQueue.invokeLater {
-					JOptionPane.showMessageDialog(null,
-						"A fatal error occurred: \n$e",
-						"packwiz-installer", JOptionPane.ERROR_MESSAGE)
+					ExceptionListWindow(listOf(ExceptionDetails("Installer startup", e)), CompletableFuture(),
+						1, false, null, fatal = true).isVisible = true
 					exitProcess(1)
 				}
 				// In case the EventQueue is broken, exit after 1 minute
