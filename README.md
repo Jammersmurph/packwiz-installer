@@ -24,6 +24,11 @@ participating engines. An interrupted commit rolls back at the start of the
 next run. Keep `.packupdater/transaction` intact for recovery. Approved MultiMC
 changes are a separate write following a successful pack update.
 
+If **Recovery is paused** appears, close Minecraft and the launcher, then
+relaunch. Files that already match their backups are left in place. If a file
+remains blocked, recovery tries the other files and keeps the journal for the
+next launch. See the [recovery guide](https://jammersmurph.github.io/PackUpdater/docs/troubleshooting-and-recovery/#recover-after-an-interruption).
+
 For a one-time check, put `verify` in `<pack-folder>/.packupdater/request`.
 The installer compares against the current pack without installing payloads
 or changing the manifest. `repair` forces a full check and applies the current

@@ -1,5 +1,6 @@
 package link.infra.packwiz.installer.ui.gui
 
+import dev.packupdater.sync.InstallTransaction.RecoveryException
 import link.infra.packwiz.installer.request.RequestException
 import link.infra.packwiz.installer.ui.IUserInterface.ExceptionListResult
 import link.infra.packwiz.installer.ui.data.ExceptionDetails
@@ -17,7 +18,13 @@ internal fun guidance(error: Throwable, context: String = ""): Guidance {
 	val causes = generateSequence(error) { it.cause }.take(12).toList()
 	val text = (context + " " + causes.joinToString(" ") { it.message.orEmpty() }).lowercase()
 	val status = causes.filterIsInstance<RequestException.Response.HTTP>().firstOrNull()?.res?.code
+	val recovery = causes.filterIsInstance<RecoveryException>().firstOrNull()
+	val denied = causes.any { it is AccessDeniedException } || "permission denied" in text || "used by another process" in text
 	return when {
+		recovery != null && denied ->
+			Guidance("Recovery is paused", "The installer couldn’t replace “${recovery.relativePath.fileName}”. Close Minecraft and your launcher, then reopen the launcher and try again. Keep the .packupdater folder so recovery can finish.")
+		recovery != null ->
+			Guidance("Recovery is paused", "The installer couldn’t restore “${recovery.relativePath.fileName}”. Keep the .packupdater folder and ask the pack author for help. Show details lists the affected path.")
 		context == "Launch options" ->
 			Guidance("The installer couldn’t start", "Check the installer options in your launcher. If you didn’t set them up, ask the pack author for help.")
 		"hash mismatch" in text || "invalid mod file hash" in text || "hash is invalid" in text ->
@@ -26,7 +33,7 @@ internal fun guidance(error: Throwable, context: String = ""): Guidance {
 			Guidance("Another update is running", "Wait for the other installer to finish, then launch the pack again.")
 		"no space left" in text || "not enough space" in text ->
 			Guidance("There’s not enough disk space", "Free up space on the drive where Minecraft is installed, then try again.")
-		causes.any { it is AccessDeniedException } || "permission denied" in text || "used by another process" in text ->
+		denied ->
 			Guidance("A file couldn’t be changed", "Close other copies of Minecraft and check that you can write to the pack folder. Then try again.")
 		status == 404 || causes.any { it is RequestException.Response.File.FileNotFound } ->
 			Guidance("A pack file is missing", "Ask the pack author to check the file or download link. Try again after it’s been restored.")
@@ -113,7 +120,7 @@ class ExceptionListWindow(
 				}
 			}
 		})
-		if (allowsIgnore) buttons.add(JButton("Skip update").apply {
+		if (allowsIgnore && first.exception !is RecoveryException) buttons.add(JButton("Skip update").apply {
 			addActionListener { finish(ExceptionListResult.IGNORE) }
 		})
 		val close = JButton("Close").apply { addActionListener { finish(ExceptionListResult.CANCEL) } }
